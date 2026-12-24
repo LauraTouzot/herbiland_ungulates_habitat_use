@@ -155,22 +155,7 @@ camtrap_history_selection <- function(camtrap_history,
   selected_stations <- names(keep)[keep]
   cols_to_keep <- c("date", intersect(selected_stations, names(selected_period)))
   seasonal_data_filtered <- selected_period[, cols_to_keep, drop = FALSE]
-  
-  # life_histories <- read.csv(file = "data/bauges/life_problems_file.csv")
-  # life_histories <- life_histories %>% dplyr::select(-X)
-  # 
-  # all_dates <- tibble(date = seq(as.Date("2023-05-01"), as.Date("2025-10-31"), by = "day"))
-  # 
-  # df1_full <- all_dates %>% left_join(seasonal_data_filtered, by = "date") %>%
-  #                           dplyr::mutate(dplyr::across(-date, ~ tidyr::replace_na(.x, 0)))
-  # 
-  # life_histories <- life_histories %>% dplyr::mutate(date = as.Date(date))
-  # df2_full <- all_dates %>% left_join(life_histories, by = "date") |>
-  #                           dplyr::mutate(across(-date, ~ tidyr::replace_na(.x, 0)))
-  # 
-  # combined <- left_join(df1_full, df2_full, by = "date")
-  # seasonal_data_filtered <- combined
-  
+
   return(seasonal_data_filtered)
   
 }
@@ -199,7 +184,7 @@ camtrap_infos_selection_addition <- function(camera_infos, selected_camtrap_hist
                                                  habitat == "rocher" ~ "rocky",
                                                  TRUE ~ habitat)) %>%
               
-               dplyr::select(station, area, expo, long, lat, elevation, habitat, 
+               dplyr::select(station, expo, long, lat, elevation, habitat, 
                              current_model, current_PIR, 
                              detect_dist, scente, fermeture_1, fermeture_2, steep_slope) %>% 
     
@@ -272,13 +257,13 @@ camtrap_infos_selection_addition <- function(camera_infos, selected_camtrap_hist
   
   ### Adding distance to nearest refuge 
   refuges_proj <- sf::st_transform(refuges, crs = 2154)
-  
+
   refuges_proj <- refuges_proj[!sf::st_is_empty(refuges_proj), ]
   refuges_proj <- refuges_proj[sf::st_is_valid(refuges_proj), ]
   refuges_proj <- sf::st_make_valid(refuges_proj)
   refuges_proj <- refuges_proj[!sf::st_is_empty(refuges_proj), ]
   refuges_pts <- suppressWarnings(sf::st_centroid(refuges_proj))
-  
+
   df_sf_l93 <- sf::st_transform(df_sf, crs = 2154)
   nearest_idx <- sf::st_nearest_feature(df_sf_l93, refuges_pts)
   df$dist_refuge_m <- as.numeric(sf::st_distance(df_sf_l93,
@@ -296,7 +281,7 @@ camtrap_infos_selection_addition <- function(camera_infos, selected_camtrap_hist
   df$dist_skilift_m <- as.numeric(sf::st_distance(df_sf_l93,
                                                   skilift_proj[nearest_lift, ],
                                                   by_element = TRUE))
-  
+
   ### Combining in distance to nearest human feature
   df <- df %>% dplyr::mutate(dist_human_feature_m = pmin(dist_refuge_m, dist_skilift_m, na.rm = TRUE))
   
@@ -304,7 +289,7 @@ camtrap_infos_selection_addition <- function(camera_infos, selected_camtrap_hist
   
   
   if (site == "mb") {
-    df_selected <- all_infos %>% dplyr::select(station, long, lat, area,
+    df_selected <- all_infos %>% dplyr::select(station, long, lat, 
                                                habitat,
                                                elevation,
                                                current_model, current_PIR,
@@ -735,40 +720,34 @@ plot_density_per_site_species <- function(detection_intervals_list, site, specie
 
 
 
-create_sequences <- function(deepfaune_filtered, species_name, threshold, max_gap_sec) {
+### Function to group the images of a species into independent detections (blocks)
+## a new block starts when at least `threshold` seconds have passed since the previous image of the same station;
+## otherwise the image belongs to the current block, whatever the total duration of the block (1 block = 1 detection)
+## NB: images from a same trigger (a few seconds apart, cf. gap_sec) are necessarily in the same block
+create_sequences <- function(deepfaune_filtered, species_name, threshold) {
   
-  species_data <- deepfaune_filtered %>% dplyr::filter(predictionbase == species_name)
+  species_data <- deepfaune_filtered %>% dplyr::filter(predictionbase %in% species_name)
   
   # initial check
   if (nrow(species_data) == 0) {
-    warning(paste("No data for species:", species_name))
+    warning(paste("No data for species:", paste(species_name, collapse = ", ")))
     return(NULL)
   }
   
-  sequences <- species_data %>% dplyr::mutate(datetime_full = lubridate::ymd_hms(paste(datetime_date, datetime_time)),
-                                              year = lubridate::year(datetime_full)) %>%
-                                dplyr::arrange(station, year, datetime_full) %>%
+  sequences <- species_data %>% dplyr::mutate(datetime_full = lubridate::ymd_hms(paste(datetime_date, datetime_time))) %>%
+                                dplyr::arrange(station, datetime_full) %>%
                                 dplyr::group_by(station) %>%
                                 dplyr::mutate(time_diff_sec = as.numeric(difftime(datetime_full, dplyr::lag(datetime_full), units = "secs")),
-                                              sequence_id = cumsum(ifelse(is.na(time_diff_sec) | time_diff_sec > max_gap_sec, 1, 0))) %>%
-                                dplyr::group_by(station, sequence_id) %>%
-                                dplyr::mutate(time_spent_sec = as.numeric(difftime(max(datetime_full), min(datetime_full), units = "secs")),
-                                              time_spent_sec = ifelse(time_spent_sec == 0, 1, time_spent_sec)) %>%
-                                dplyr::ungroup() %>%
-                                dplyr::group_by(station, sequence_id) %>%
-                                dplyr::mutate(sequence_start = min(datetime_full)) %>%
-                                dplyr::mutate(n_blocks = ceiling((time_spent_sec + 1) / threshold),
-                                              n_blocks = ifelse(n_blocks == 0, 1, n_blocks)) %>%
-                                dplyr::rowwise() %>%
-                                dplyr::mutate(blocks = list(0:(n_blocks - 1))) %>%
-                                tidyr::unnest(blocks) %>%
-                                dplyr::mutate(block_start = sequence_start + lubridate::seconds(blocks * seq_threshold),
-                                              date = as.Date(block_start),
-                                              hour = format(block_start, "%H:%M:%S")) %>%
-                                dplyr::distinct(station, date, hour, .keep_all = TRUE) %>%
-                                dplyr::ungroup() %>%
-                                dplyr::select(station, date, hour) %>%
-                                dplyr::mutate(detection = 1) %>%
+                                              block_id = cumsum(is.na(time_diff_sec) | time_diff_sec >= threshold)) %>%
+                                dplyr::group_by(station, block_id) %>%
+                                dplyr::summarise(block_start = min(datetime_full),
+                                                 time_spent_sec = as.numeric(difftime(max(datetime_full), min(datetime_full), units = "secs")),
+                                                 .groups = "drop") %>%
+                                dplyr::mutate(date = as.Date(block_start), # a block is attributed to the day it starts
+                                              hour = format(block_start, "%H:%M:%S"),
+                                              detection = 1,
+                                              time_spent_min = pmax(time_spent_sec, 1) / 60) %>% # time between first and last image of the block (at least 1 second)
+                                dplyr::select(station, date, hour, detection, time_spent_min) %>%
                                 dplyr::arrange(station, date, hour)
   
   return(sequences)
@@ -791,12 +770,15 @@ create_detection_matrix <- function(sequences, camtrap_history, selected_camtrap
   
   detections_daily <- sequences %>% dplyr::filter(station %in% valid_stations) %>%
                                     dplyr::group_by(station, date) %>% 
-                                    dplyr::summarise(n_detections = n(), .groups = "drop")
+                                    dplyr::summarise(n_detections = n(),
+                                                     time_spent_min = sum(time_spent_min), # total time per day, in minutes
+                                                     .groups = "drop")
   
   detection_matrix <- tidyr::expand_grid(station = valid_stations,
                                          date = date_grid$date) %>%
                       dplyr::left_join(detections_daily, by = c("station", "date")) %>%
-                      dplyr::mutate(n_detections = tidyr::replace_na(n_detections, 0))
+                      dplyr::mutate(n_detections = tidyr::replace_na(n_detections, 0),
+                                    time_spent_min = tidyr::replace_na(time_spent_min, 0))
   
   
   camtrap_long <- camtrap_history_filtered %>% tidyr::pivot_longer(cols = -date,
@@ -804,8 +786,9 @@ create_detection_matrix <- function(sequences, camtrap_history, selected_camtrap
                                                                    values_to = "operational")
 
   detection_nb_day <- detection_matrix %>% dplyr::left_join(camtrap_long, by = c("station", "date")) %>%
-                                           dplyr::mutate(n_detections = ifelse(operational == 0 | is.na(operational), NA, n_detections)) %>%
-                                           dplyr::select(station, date, n_detections)
+                                           dplyr::mutate(n_detections = ifelse(operational == 0 | is.na(operational), NA, n_detections),
+                                                         time_spent_min = ifelse(operational == 0 | is.na(operational), NA, time_spent_min)) %>%
+                                           dplyr::select(station, date, n_detections, time_spent_min)
 
 
   return(detection_nb_day)
@@ -890,13 +873,15 @@ plot_rai <- function(camera_infos, detection_matrix, rai, site, species, groupin
                                           lubridate::isoweek(date)
                                             } else {
                                               day_since_start <- as.numeric(date - as.Date(paste0(year, "-", sprintf("%02d", start_month), "-01")))
-                                              floor(day_since_start / grouping_days)
+                                              floor(day_since_start / grouping_days + 1) # same numbering as in calculate_rai()
                                             }) %>%
-                                          dplyr::filter(is.na(n_detections)) %>%
+                                          dplyr::group_by(station, year, period) %>%
+                                          dplyr::filter(all(is.na(n_detections))) %>% # no operational day at all during the period
+                                          dplyr::ungroup() %>%
                                           dplyr::left_join(camera_infos %>% dplyr::select(station, elevation), by = "station") %>%
                                           dplyr::distinct(station, elevation, year, period)  
     
-    non_operational <- non_operational %>% dplyr::mutate(station_label = factor(station, levels = station_order))
+  non_operational <- non_operational %>% dplyr::mutate(station_label = factor(station, levels = station_order))
     
   # Common color scale limits so the fill gradient is consistent across chunks
   fill_min <- min(rai_plot$rai[rai_plot$rai > 0], na.rm = TRUE)
@@ -1048,72 +1033,24 @@ compute_detection_effort_for_month_effect <- function(detection_nb, grouping_day
 
 
 
-compute_livestock_presence_for_month_effect <- function(detection_nb, grouping_days, start_month, end_month) {
+### Function to compute ONE livestock value per station x year x month
+## livestock_nb = daily values per station (blocks defined with the 10-minute threshold in create_sequences())
+## variable = "n_detections" (daily number of independent detections) or "time_spent_min" (daily time spent in front of the camera, in minutes)
+## value = mean of these daily values over the operational days of the month (NA if the camera never worked during the month)
+compute_livestock_by_month <- function(livestock_nb, start_month, end_month, variable = "n_detections") {
   
-  if (is.null(detection_nb)) {
-    warning("No detection matrix provided")
-    return(NULL)
-  }
+  if (is.null(livestock_nb)) stop("No livestock detection matrix provided")
   
-  # specific case of a weekly grouping
-  if (grouping_days == 7) {
-    
-    detection_data <- detection_nb %>% dplyr::mutate(year = lubridate::year(date), period = lubridate::isoweek(date))
-    
-  } else { # month by month computation for grouping_days ∈ {2,3,5,6} to include the 31st 
-    
-    n_periods_for_month <- function(n_days_in_month, grouping_days) {
-      
-      floor(n_days_in_month / grouping_days) +
-        ifelse(n_days_in_month %% grouping_days > 0 & n_days_in_month == 31, 0, 
-               ifelse(n_days_in_month %% grouping_days > 0, 1, 0))
-    }
-    
-    
-    assign_period_in_month <- function(day_of_month, n_days_in_month, grouping_days) {
-      
-      n_complete <- floor(n_days_in_month / grouping_days)
-      remainder <- n_days_in_month %% grouping_days
-      p <- floor((day_of_month - 1) / grouping_days)
-      if (remainder > 0) p <- pmin(p, n_complete - 1)
-      return(p)
-      
-    }
-    
-    
-    months_seq <- ((start_month - 1 + 0:11) %% 12) + 1
-    
-    ref_year <- 2000
-    days_per_month <- lubridate::days_in_month(as.Date(paste0(ref_year, "-", sprintf("%02d", months_seq), "-01")))
-    
-    periods_per_month <- purrr::map_int(days_per_month, ~ n_periods_for_month(.x, grouping_days))
-    
-    cumulative_offset <- c(0, cumsum(periods_per_month[-length(periods_per_month)]))
-    offset_lookup <- setNames(cumulative_offset, months_seq)
-    
-    detection_data <- detection_nb %>% dplyr::mutate(year = lubridate::year(date),
-                                                     month = lubridate::month(date),
-                                                     day_of_month = lubridate::mday(date),
-                                                     n_days_in_month = lubridate::days_in_month(date),
-                                                     period_in_month = purrr::pmap_int(list(day_of_month, n_days_in_month), function(d, n) assign_period_in_month(d, n, grouping_days)),
-                                                     month_offset = offset_lookup[as.character(month)],
-                                                     period = month_offset + period_in_month) %>%
-                                      dplyr::select(-month, -day_of_month, -n_days_in_month, -period_in_month, -month_offset)
-  }
-  
-  detection_effort <- detection_data %>% dplyr::group_by(station, year, period) %>%
-                                         dplyr::summarise(effort = sum(!is.na(n_detections)),
-                                                          detection = if (all(is.na(n_detections))) NA_real_ else sum(n_detections, na.rm = TRUE),
-                                         .groups = "drop")
-  
-  return(detection_effort)
+  livestock_nb %>% dplyr::mutate(year = lubridate::year(date),
+                                 month = lubridate::month(date)) %>%
+                   dplyr::filter(month >= start_month, month <= end_month) %>%
+                   dplyr::group_by(station, year, month) %>%
+                   dplyr::summarise(value = mean(.data[[variable]], na.rm = TRUE), .groups = "drop") %>%
+                   dplyr::mutate(value = ifelse(is.nan(value), NA_real_, value),
+                                 new_id = paste(station, year, month.name[month], sep = "_")) %>%
+                   dplyr::select(new_id, value)
   
 }
-
-
-
-
-
 
 
 compute_detection_effort <- function(detection_nb, grouping_days, start_month, end_month) {
@@ -1337,39 +1274,20 @@ assign_period <- function(data, grouping_days, start_month) {
 }
 
 
-compute_climate_variable_matrix <- function(daily_climate_matrix,
-                                            variable,
-                                            grouping_days,
-                                            start_month,
-                                            end_month,
-                                            scale = TRUE) {
+### Function to compute ONE climate value per station x year x month (mean of the daily values)
+## no scaling here: it is done in compute_site_level_variables()
+compute_climate_by_month <- function(daily_climate_matrix, variable, start_month, end_month) {
   
-  aggregated <- daily_climate_matrix %>% dplyr::filter(lubridate::month(date) >= start_month,
-                                                       lubridate::month(date) <= end_month) %>%
-                                          assign_period(grouping_days, start_month) %>%
-                                          dplyr::group_by(station, year, period) %>%
-                                          dplyr::summarise(value = mean(.data[[variable]], na.rm = TRUE),
-                                                           .groups = "drop") %>%
-                                          dplyr::mutate(value = ifelse(is.nan(value), NA_real_, value))
-  
-  wide_matrix <- aggregated %>% dplyr::arrange(station, year) %>%
-                                dplyr::mutate(period_label = sprintf("p%02d", period),
-                                              station_year = paste0(station, "_", year)) %>%
-                                dplyr::select(station_year, period_label, value) %>%
-                                tidyr::pivot_wider(names_from = period_label, values_from = value) %>%
-                                dplyr::select(station_year, sort(setdiff(names(.), "station_year"))) %>%
-                                tibble::column_to_rownames(var = "station_year")
-  
-  if (!scale) return(as.matrix(wide_matrix))
-
-  mat <- as.matrix(wide_matrix)
-  scaled_vec <- as.numeric(scale(as.vector(mat)))
-  as.data.frame(matrix(scaled_vec,
-                       nrow = nrow(mat), ncol = ncol(mat),
-                       dimnames = dimnames(mat)))
+  daily_climate_matrix %>% dplyr::mutate(year = lubridate::year(date),
+                                         month = lubridate::month(date)) %>%
+                           dplyr::filter(month >= start_month, month <= end_month) %>%
+                           dplyr::group_by(station, year, month) %>%
+                           dplyr::summarise(value = mean(.data[[variable]], na.rm = TRUE), .groups = "drop") %>%
+                           dplyr::mutate(value = ifelse(is.nan(value), NA_real_, value),
+                                         new_id = paste(station, year, month.name[month], sep = "_")) %>%
+                           dplyr::select(new_id, value)
   
 }
-
 
 
 ### Reformatting matrices to have stack also by months
@@ -1445,7 +1363,11 @@ build_site_covariates_by_month <- function(reshaped_matrix, month_levels = month
   
   
 
-compute_site_level_variables <- function(y_matrix, camtraps, species) {
+compute_site_level_variables <- function(y_matrix, camtraps, species,
+                                         temperature_by_month,
+                                         snow_depth_by_month,
+                                         livestock_by_month,
+                                         livestock_time_by_month) {
   
   # distance to refuge variable chosen according to the species of interest
   dist_col <- switch(species,
@@ -1461,10 +1383,19 @@ compute_site_level_variables <- function(y_matrix, camtraps, species) {
                dplyr::mutate(station = stringr::str_extract(station_year, "^[^_]+"),
                              year = stringr::str_extract(station_year, "\\d{4}$")) %>%
                dplyr::left_join(camtraps, by = "station") %>%
+               
+               # monthly covariates: one value per station x year x month, i.e. per row of y
+               dplyr::left_join(temperature_by_month %>% dplyr::rename(temperature = value), by = "new_id") %>%
+               dplyr::left_join(snow_depth_by_month %>% dplyr::rename(snow_depth = value), by = "new_id") %>%
+               dplyr::left_join(livestock_by_month %>% dplyr::rename(livestock = value), by = "new_id") %>%
+               dplyr::left_join(livestock_time_by_month %>% dplyr::rename(livestock_time = value), by = "new_id") %>%
+    
                dplyr::mutate(station = as.factor(station),
-                             year = as.factor(year),
-                             station_year = as.factor(station_year),
-                             month = factor(month, levels = month.name),
+                             year = as.factor(year), # factor, e.g. "2023"
+                             station_year = as.factor(paste(station, year, sep = "_")), # factor, e.g. "para1400_2023"
+                             station_id = as.numeric(station), # numeric identifiers, required by spOccupancy for random effects
+                             station_year_id = as.numeric(station_year),
+                             month = factor(month, levels = month.name), # factor, in calendar order
                             
                              habitat = as.factor(habitat),
                              northness = as.numeric(northness),
@@ -1472,18 +1403,31 @@ compute_site_level_variables <- function(y_matrix, camtraps, species) {
                              slope = as.numeric(slope),
                              slope_scaled = as.vector(scale(slope)),
                             
-                             dist_path = as.numeric(prox_path_350),
+                             prox_path = as.numeric(prox_path_350),
+                             prox_path_scaled = as.vector(scale(prox_path)),
+                             dist_path = as.numeric(dist_path_m),
                              dist_path_scaled = as.vector(scale(dist_path)),
                              dist_human_feature = as.numeric(dist_human_feature_m),
                              dist_human_feature_scaled = as.vector(scale(dist_human_feature)),
                             
                              dist_to_refuge = as.numeric(.data[[dist_col]]),
-                             dist_to_refuge_scaled = as.vector(scale(dist_to_refuge))) %>%
+                             dist_to_refuge_scaled = as.vector(scale(dist_to_refuge)),
+                            
+                             temperature_scaled = as.vector(scale(temperature)),
+                             snow_depth_scaled = as.vector(scale(snow_depth)),
+                             livestock_scaled = as.vector(scale(livestock)),
+                             livestock_time_scaled = as.vector(scale(livestock_time))) %>%
     
               dplyr::select(-long, -lat, -current_PIR, -current_model)
   
   # sanity check
   stopifnot(identical(site_covs$new_id, rownames(y_matrix)))
+  
+  # NAs are not allowed in occ.covs: these rows will be removed by clean_spocc_data()
+  for (v in c("temperature", "snow_depth", "livestock", "livestock_time")) {
+    n_na <- sum(is.na(site_covs[[v]]))
+    if (n_na > 0) warning(n_na, " station-year-month rows without value for ", v)
+  }
   
   site_covs
 }
@@ -1505,11 +1449,7 @@ compute_site_coordinates <- function(y_matrix, camtraps) {
   }
 
 
-compute_detection_variables <- function(effort_matrix,
-                                        temp_matrix,
-                                        snow_matrix,
-                                        livestock_matrix,
-                                        site_covs) {
+compute_detection_variables <- function(effort_matrix, site_covs) {
   
   ref_rows <- site_covs$new_id
 
@@ -1534,15 +1474,12 @@ compute_detection_variables <- function(effort_matrix,
   }
   
   list(
-    effort     = align_to_ref(effort_matrix, "effort"),
-    temp       = align_to_ref(temp_matrix,   "temp"),
-    snow       = align_to_ref(snow_matrix,   "snow"),
-    livestock  = align_to_ref(livestock_matrix, "livestock"),
+    effort = align_to_ref(effort_matrix, "effort"),
     visibility = factor(site_covs$detect_dist,
                         levels = c("less_10m", "10_20m", "20_30m", "up_30m")),
-    fermeture  = factor(site_covs$fermeture_1,
-                        levels = c("open", "semi_open", "closed")),
-    month      = factor(site_covs$month, levels = month.name)
+    fermeture = factor(site_covs$fermeture_1,
+                       levels = c("open", "semi_open", "closed")),
+    month = factor(site_covs$month, levels = month.name)
   )
 }
 

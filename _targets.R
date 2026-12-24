@@ -21,7 +21,9 @@ for (pkg in packages.in) if(!(pkg %in% rownames(installed.packages()))) install.
 options(tidyverse.quiet = TRUE, clustermq.scheduler = "multiprocess")
 tar_option_set(packages = packages.in, 
                memory = "transient", garbage_collection = TRUE,
-               controller = crew_controller_local(workers = 6))
+               controller = crew_controller_local(workers = 6),
+               workspace_on_error = TRUE)
+
 
 
 # Configuration of the 2 study sites
@@ -45,12 +47,15 @@ lowest_elevation <- 1390 # lowest elevation for a station to be included
 
 species_list <- c("chamois", "reddeer") 
 
-gap_sec = 6
-seq_threshold = 60 # threshold used to define / create a sequence
+gap_sec = 6 # maximum time (in seconds) between images of a same trigger - used in compute_detection_intervals()
+# minimum time (in seconds) between two independent detections, for each species: below it, images are grouped in a single block
+seq_threshold <- c(reddeer = 21 * 60,   # 21 minutes
+                   chamois = 16 * 60,   # 16 minutes
+                   livestock = 10 * 60) # 10 minutes, domestic herbivores (sheep and cow)
 # groupings_month <- c(2, 3, 5, 6, 7) # number of days used to compute visits when a month effect is included
 # groupings_days <- c(2, 3, 4, 5, 6, 7) # number of days used to compute visits
 
-groupings_month <- 3 # number of days used to compute visits when a month effect is included
+groupings_month <- 4 # number of days used to compute visits when a month effect is included
 
 
 
@@ -76,17 +81,16 @@ list(
                                                    files_pattern = list(deepfaune_raw = "deepfaune.*\\.csv$"),
                                                    delimiters = list(deepfaune_raw = ","))$deepfaune_raw),
           
-          tar_target(visibility, sf::st_read(list.files(path, pattern = "freq.*\\.gpkg$", 
-                                                        full.names = TRUE)[1], 
-                                             quiet = TRUE)),      
-
+          tar_target(visibility, sf::st_read(list.files(path, pattern = ".*\\_freq.gpkg$",
+                                                     full.names = TRUE)[1],
+                                          quiet = TRUE)),   
           
-          tar_target(refuges, sf::st_read(list.files(path, pattern = "building_refuges_OSM.*\\.geojson$", 
-                                                          full.names = TRUE)[1], 
-                                               quiet = TRUE)),
+          tar_target(refuges, sf::st_read(list.files(path, pattern = "building_refuges_OSM.*\\.(gpkg|geojson)$",
+                                           full.names = TRUE)[1],
+                                quiet = TRUE)),   
           
-          tar_target(skilift, sf::st_read(list.files(path, pattern = "skilift_OSM.*\\.geojson$", 
-                                                     full.names = TRUE)[1], 
+          tar_target(skilift, sf::st_read(list.files(path, pattern = "skilift_OSM.*\\.geojson$",
+                                                     full.names = TRUE)[1],
                                           quiet = TRUE)),
           
           tar_target(s2m_atmo_file, find_file(path, "s2m_.*_atmospheric_.*\\.Rdata$"), format = "file"),
@@ -125,11 +129,17 @@ list(
           ### 6. Computing livestock matrix
           tar_target(livestock_nb_day, create_sequences(deepfaune_filtered, 
                                                         species = c("sheep", "cow"),
-                                                        threshold = seq_threshold,
-                                                        max_gap_sec = gap_sec)),
+                                                        threshold = seq_threshold[["livestock"]])),
           
           tar_target(livestock_nb_matrix, create_detection_matrix(livestock_nb_day, selected_camtrap_history, selected_camtraps)),
-                     
+          
+          ### 7. Computing monthly site covariates (one value per station x year x month)
+          tar_target(temperature_by_month, compute_climate_by_month(daily_climate_matrix, "tair_max", beginning_month, ending_month)),
+          tar_target(snow_depth_by_month, compute_climate_by_month(daily_climate_matrix, "snow_depth_m", beginning_month, ending_month)),
+          tar_target(livestock_by_month, compute_livestock_by_month(livestock_nb_matrix, beginning_month, ending_month)), # mean daily number of detections
+          tar_target(livestock_time_by_month, compute_livestock_by_month(livestock_nb_matrix, beginning_month, ending_month,
+                                                                         variable = "time_spent_min")), # mean daily time spent in front of the camera (minutes)
+          
           tar_map(
              values = tibble::tibble(species = species_list),
              names = species,
@@ -144,16 +154,17 @@ list(
 
           tar_target(density_plots_detection, plot_density_per_site_species(detection_intervals, site, species), format = "file"),
 
-          tar_target(detection_nb_day, create_sequences(deepfaune_filtered, species, threshold = seq_threshold, max_gap_sec = gap_sec)),
+          tar_target(detection_nb_day, create_sequences(deepfaune_filtered, species, threshold = seq_threshold[[species]])),
           tar_target(detection_nb_matrix, create_detection_matrix(detection_nb_day, selected_camtrap_history, selected_camtraps)),
 
 
          # computing and plotting RAI
+         
+         # tar_map to uncomment if month effect is required
          # tar_map(
          #    values = tibble::tibble(grouping_days = groupings_days),
          #    names = grouping_days,
 
-          # tar_map to uncomment if month effect is required
           tar_map(
             values = tibble::tibble(grouping_month = groupings_month),
             names = grouping_month,
@@ -178,17 +189,10 @@ list(
         tar_target(effort_variable_month_effect, compute_effort_matrix(detection_effort_groupings_month_effect, grouping_month, beginning_month, ending_month)),
         tar_target(month_variable, compute_month_matrix(detection_effort_groupings_month_effect, grouping_month, beginning_month, ending_month)),
 
-        tar_target(temperature_variable_month_effect, compute_climate_variable_matrix(daily_climate_matrix, "tair_max", grouping_month, beginning_month, ending_month)),
-        tar_target(snow_depth_variable_month_effect, compute_climate_variable_matrix(daily_climate_matrix, "snow_depth_m", grouping_month, beginning_month, ending_month)),
-        tar_target(livestock_detection_effort_month_effect, compute_livestock_presence_for_month_effect(livestock_nb_matrix, grouping_month, beginning_month, ending_month)),
-        tar_target(livestock_variable_month_effect, compute_y_matrix(livestock_detection_effort_month_effect)),
 
         # reshaping matrices stacked by month
         tar_target(y_by_month_replicate, reshape_to_month_replicates(y_matrix_month_effect, month_variable)),
         tar_target(effort_by_month_replicate, reshape_to_month_replicates(effort_variable_month_effect, month_variable)),
-        tar_target(temperature_by_month_replicate, reshape_to_month_replicates(temperature_variable_month_effect, month_variable)),
-        tar_target(snow_depth_by_month_replicate, reshape_to_month_replicates(snow_depth_variable_month_effect, month_variable)),
-        tar_target(livestock_by_month_replicate, reshape_to_month_replicates(livestock_variable_month_effect, month_variable)),
 
         # recreating "month" and "station_year" site covariates
         tar_target(site_covariates_by_month, build_site_covariates_by_month(y_by_month_replicate)),
@@ -196,13 +200,14 @@ list(
         # computing data into the appropriate format to run occupancy models using spOccupancy
         tar_target(site_covs_pgocc, compute_site_level_variables(y_by_month_replicate,
                                                                  selected_camtraps,
-                                                                 species)),
+                                                                 species,
+                                                                 temperature_by_month,
+                                                                 snow_depth_by_month,
+                                                                 livestock_by_month,
+                                                                 livestock_time_by_month)),
 
         tar_target(det_covs_pgocc,
                    compute_detection_variables(effort_matrix = effort_by_month_replicate,
-                                               temp_matrix = temperature_by_month_replicate,
-                                               snow_matrix = snow_depth_by_month_replicate,
-                                               livestock_matrix = livestock_by_month_replicate,
                                                site_covs = site_covs_pgocc)),
         tar_target(coords_pgocc,
                    compute_site_coordinates(y_by_month_replicate,
@@ -219,14 +224,15 @@ list(
                                     occ_cov_names = c("habitat",
                                                       "northness_scaled",
                                                       "slope_scaled",
+                                                      "prox_path_scaled",
                                                       "dist_path_scaled",
                                                       "dist_human_feature_scaled",
-                                                      "dist_to_refuge_scaled")))
-        # tar_target(pgocc_fit_mod1,
-        #            fit_pgocc_model_mod1(data_pgocc_clean,
-        #                                 n_samples = 10000,
-        #                                 n_burn    = 5000,
-        #                                 n_chains  = 3))
+                                                      "dist_to_refuge_scaled",
+                                                      "temperature_scaled",
+                                                      "snow_depth_scaled",
+                                                      "livestock_scaled",
+                                                      "livestock_time_scaled")))
+
             ) # tar_map grouping_days
           ) # tar_map species
         ) # tar_map sites
